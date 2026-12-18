@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>答题系统</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin:0; background:#f4f6f9; color:#1f2937; }
+  header { background:#1e40af; color:#fff; padding:14px 20px; display:flex; justify-content:space-between; align-items:center; }
+  header h1 { font-size:20px; margin:0; }
+  header button { background:rgba(255,255,255,.15); color:#fff; border:1px solid rgba(255,255,255,.4); padding:6px 14px; border-radius:6px; cursor:pointer; }
+  main { max-width:960px; margin:24px auto; padding:0 16px 60px; }
+  .card { background:#fff; border-radius:10px; padding:20px; margin-bottom:16px; box-shadow:0 1px 4px rgba(0,0,0,.08); }
+  .card h2 { margin-top:0; font-size:18px; }
+  input[type=text], input[type=password], input[type=datetime-local], input[type=number] {
+    padding:9px 12px; border:1px solid #d1d5db; border-radius:6px; font-size:15px; }
+  label { display:block; margin:10px 0 4px; font-size:14px; color:#374151; }
+  .btn { background:#1e40af; color:#fff; border:none; padding:10px 22px; border-radius:6px; font-size:15px; cursor:pointer; }
+  .btn:disabled { background:#9ca3af; cursor:not-allowed; }
+  .btn.secondary { background:#e5e7eb; color:#1f2937; }
+  .btn.danger { background:#dc2626; }
+  .btn.small { padding:5px 12px; font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { border-bottom:1px solid #e5e7eb; padding:9px 8px; text-align:left; vertical-align:top; }
+  th { background:#f9fafb; }
+  .tag { display:inline-block; padding:2px 10px; border-radius:99px; font-size:12px; }
+  .tag.running { background:#dcfce7; color:#166534; }
+  .tag.not_started { background:#fef9c3; color:#854d0e; }
+  .tag.ended { background:#e5e7eb; color:#6b7280; }
+  .tag.type { background:#dbeafe; color:#1e40af; }
+  .muted { color:#6b7280; font-size:13px; }
+  .error { color:#dc2626; }
+  .warn { color:#dc2626; font-weight:600; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .q { border-bottom:1px solid #e5e7eb; padding:16px 0; }
+  .q:last-child { border-bottom:none; }
+  .q .stem { font-weight:600; margin-bottom:10px; white-space:pre-wrap; }
+  .opt { display:block; padding:7px 10px; border:1px solid #e5e7eb; border-radius:6px; margin:6px 0; cursor:pointer; }
+  .opt:hover { background:#eff6ff; }
+  .opt input { margin-right:8px; }
+  .blank-input { margin:4px 8px 4px 0; width:200px; }
+  #exam-bar { position:sticky; top:0; background:#fff; border-radius:10px; padding:14px 20px; margin-bottom:16px;
+    box-shadow:0 2px 8px rgba(0,0,0,.12); display:flex; justify-content:space-between; align-items:center; z-index:10; }
+  #countdown { font-size:22px; font-weight:700; color:#1e40af; font-variant-numeric:tabular-nums; }
+  #countdown.urgent { color:#dc2626; }
+  .big-score { font-size:40px; font-weight:800; color:#1e40af; }
+  .checkbox-line { display:flex; align-items:center; gap:8px; margin:10px 0; font-size:14px; }
+  .checkbox-line label { margin:0; }
+  a { color:#1e40af; }
+</style>
+</head>
+<body>
+<header>
+  <h1>📝 答题系统</h1>
+  <button id="nav-btn" onclick="toggleAdmin()">管理端</button>
+</header>
+<main id="app"></main>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const TYPE_LABEL = {single:'单选', multi:'多选', judge:'判断', fill:'填空', practical:'实操'};
+const STATUS_LABEL = {not_started:'未开始', running:'进行中', ended:'已结束'};
+let adminToken = localStorage.getItem('admin_token') || '';
+let student = JSON.parse(localStorage.getItem('student') || 'null');
+let serverOffset = 0; // 服务器时间 - 本地时间 (ms)
+let timers = [];
+
+function clearTimers(){ timers.forEach(clearInterval); timers = []; }
+function fmtTime(iso){ return iso ? iso.replace('T',' ').slice(0,16) : ''; }
+function serverNow(){ return Date.now() + serverOffset; }
+function syncOffset(serverNowIso){ if(serverNowIso) serverOffset = new Date(serverNowIso).getTime() - Date.now(); }
+
+async function api(path, opts = {}){
+  opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers || {});
+  if (adminToken) opts.headers['Authorization'] = 'Bearer ' + adminToken;
+  const resp = await fetch(path, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || ('请求失败 ' + resp.status));
+  return data;
+}
+function toggleAdmin(){
+  if ($('#app').dataset.view === 'admin') showStudentHome();
+  else showAdmin();
+}
+
+/* ============ 考生端 ============ */
+async function showStudentHome(){
+  clearTimers();
+  $('#nav-btn').textContent = '管理端';
+  const app = $('#app'); app.dataset.view = 'student';
+  app.innerHTML = `
+    <div class="card">
+      <h2>考生进入</h2>
+      <div class="row">
+        <input type="text" id="stu-name" placeholder="姓名" value="${esc(student?.name || '')}">
+        <input type="text" id="stu-workid" placeholder="工号" value="${esc(student?.work_id || '')}">
+        <button class="btn" onclick="saveStudent()">确认</button>
+      </div>
+      <p class="muted">填写姓名和工号后，下方选择进行中的考试进入答题。同一工号同一场考试只能交卷一次。</p>
+    </div>
+    <div class="card"><h2>考试列表</h2><div id="exam-list">加载中…</div></div>`;
+  await loadStudentExams();
+  timers.push(setInterval(loadStudentExams, 15000));
+}
+async function saveStudent(){
+  const name = $('#stu-name').value.trim(), work_id = $('#stu-workid').value.trim();
+  if (!name || !work_id){ alert('请填写姓名和工号'); return; }
+  student = {name, work_id};
+  localStorage.setItem('student', JSON.stringify(student));
+  await loadStudentExams();
+}
+async function loadStudentExams(){
+  const el = $('#exam-list'); if (!el) return;
+  try {
+    const data = await api('/api/exams?work_id=' + encodeURIComponent(student?.work_id || ''));
+    syncOffset(data.server_now);
+    if (!data.exams.length){ el.innerHTML = '<p class="muted">暂无考试</p>'; return; }
+    el.innerHTML = `<table><tr><th>考试</th><th>开启时间</th><th>结束时间</th><th>状态</th><th>操作</th></tr>` +
+      data.exams.map(e => {
+        let action;
+        if (e.submitted){
+          const p = e.submitted.practical_score === null ? '，实操待评分' : '';
+          action = `<span class="tag ended">已交卷</span> 得分 ${e.submitted.total_score} / ${e.submitted.max_score}${p}`;
+        } else if (e.status === 'running'){
+          action = `<button class="btn small" onclick="enterExam(${e.id})">进入答题</button>`;
+        } else if (e.status === 'not_started'){
+          action = `<span class="muted" data-countdown="${e.start_at}">未开始</span>`;
+        } else {
+          action = '<span class="muted">已结束</span>';
+        }
+        return `<tr><td><b>${esc(e.name)}</b><br><span class="muted">${e.question_count} 题 · 满分 ${e.total_score}</span></td>
+          <td>${fmtTime(e.start_at)}</td><td>${fmtTime(e.end_at)}</td>
+          <td><span class="tag ${e.status}">${STATUS_LABEL[e.status]}</span></td><td>${action}</td></tr>`;
+      }).join('') + '</table>';
+    tickCountdowns();
+  } catch(err){ el.innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+}
+function tickCountdowns(){
+  document.querySelectorAll('[data-countdown]').forEach(el => {
+    const diff = new Date(el.dataset.countdown).getTime() - serverNow();
+    if (diff <= 0){ el.textContent = '即将开始，刷新页面'; return; }
+    const h = Math.floor(diff/3600000), m = Math.floor(diff%3600000/60000), s = Math.floor(diff%60000/1000);
+    el.textContent = `距开启 ${h}小时${m}分${s}秒`;
+  });
+}
+timers.push(setInterval(tickCountdowns, 1000));
+
+let currentExam = null, switchCount = 0, lastSwitchAt = 0, submitted = false;
+
+async function enterExam(examId){
+  if (!student){ alert('请先填写姓名和工号并点确认'); return; }
+  try {
+    const data = await api(`/api/exams/${examId}/enter`, {method:'POST', body: JSON.stringify(student)});
+    syncOffset(data.server_now);
+    currentExam = data; switchCount = data.switch_count || 0; submitted = false;
+    renderExamPage();
+  } catch(err){ alert(err.message); }
+}
+
+function renderExamPage(){
+  clearTimers();
+  const {exam, questions} = currentExam;
+  const app = $('#app'); app.dataset.view = 'exam';
+  const qHtml = questions.map((q, i) => {
+    let body = '';
+    if (q.qtype === 'single' || q.qtype === 'judge'){
+      const opts = q.qtype === 'judge' ? ['对','错'] : q.options;
+      body = opts.map((opt, j) => {
+        const val = q.qtype === 'judge' ? opt : String.fromCharCode(65 + j);
+        const label = q.qtype === 'judge' ? opt : `${val}. ${esc(opt)}`;
+        return `<label class="opt"><input type="radio" name="q${q.id}" value="${val}">${label}</label>`;
+      }).join('');
+    } else if (q.qtype === 'multi'){
+      body = q.options.map((opt, j) => {
+        const val = String.fromCharCode(65 + j);
+        return `<label class="opt"><input type="checkbox" name="q${q.id}" value="${val}">${val}. ${esc(opt)}</label>`;
+      }).join('') + '<p class="muted">多选题：全对得满分，错选多选 0 分</p>';
+    } else if (q.qtype === 'fill'){
+      body = Array.from({length: q.blank_count || 1}, (_, j) =>
+        `<input type="text" class="blank-input" name="q${q.id}" placeholder="第${j+1}空">`).join('');
+    } else if (q.qtype === 'practical'){
+      body = `<input type="file" name="file_${q.id}" multiple>
+              <p class="muted">上传实操附件（可多选，单个文件不超过 200MB），提交后由管理员人工评分。</p>`;
+    }
+    return `<div class="q"><div class="stem">${i+1}. <span class="tag type">${TYPE_LABEL[q.qtype]}</span>
+      （${q.score}分）${esc(q.stem)}</div>${body}</div>`;
+  }).join('');
+  app.innerHTML = `
+    <div id="exam-bar">
+      <div><b>${esc(exam.name)}</b><br><span class="muted">${esc(student.name)}（${esc(student.work_id)}）·
+        已切屏 <b id="switch-count" class="${switchCount ? 'warn' : ''}">${switchCount}</b> 次，切屏会被记录</span></div>
+      <div style="text-align:right"><div class="muted">剩余时间</div><div id="countdown">--:--</div></div>
+    </div>
+    <div class="card">${qHtml}</div>
+    <div class="card" style="text-align:center">
+      <button class="btn" id="submit-btn" onclick="submitExam(false)">提交答卷</button>
+      <p class="muted">提交后不能修改。时间到将自动交卷。</p>
+    </div>`;
+  window.scrollTo(0, 0);
+  startExamCountdown();
+  startSwitchWatch();
+}
+
+function startExamCountdown(){
+  const end = new Date(currentExam.exam.end_at).getTime();
+  const tick = () => {
+    const diff = end - serverNow();
+    const el = $('#countdown'); if (!el) return;
+    if (diff <= 0){ el.textContent = '00:00'; submitExam(true); return; }
+    const h = Math.floor(diff/3600000), m = Math.floor(diff%3600000/60000), s = Math.floor(diff%60000/1000);
+    el.textContent = (h ? h + ':' : '') + String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0');
+    el.className = diff < 5*60000 ? 'urgent' : '';
+  };
+  tick();
+  timers.push(setInterval(tick, 1000));
+}
+
+function onSwitch(){
+  if (submitted || !currentExam) return;
+  const nowMs = Date.now();
+  if (nowMs - lastSwitchAt < 1000) return; // 防抖：visibilitychange 与 blur 常同时触发
+  lastSwitchAt = nowMs;
+  switchCount++;
+  const el = $('#switch-count');
+  if (el){ el.textContent = switchCount; el.className = 'warn'; }
+  fetch(`/api/exams/${currentExam.exam.id}/switch`, {
+    method:'POST', headers:{'Content-Type':'application/json'}, keepalive:true,
+    body: JSON.stringify({work_id: student.work_id, count: switchCount})
+  }).catch(() => {});
+}
+function startSwitchWatch(){
+  document.addEventListener('visibilitychange', () => { if (document.hidden) onSwitch(); });
+  window.addEventListener('blur', onSwitch);
+}
+
+async function submitExam(auto){
+  if (submitted) return;
+  if (!auto && !confirm('确认提交答卷？提交后不能修改。')) return;
+  submitted = true;
+  const btn = $('#submit-btn'); if (btn){ btn.disabled = true; btn.textContent = '提交中…'; }
+  const answers = {};
+  const form = new FormData();
+  form.append('name', student.name);
+  form.append('work_id', student.work_id);
+  for (const q of currentExam.questions){
+    if (q.qtype === 'single' || q.qtype === 'judge'){
+      answers[q.id] = document.querySelector(`input[name=q${q.id}]:checked`)?.value || '';
+    } else if (q.qtype === 'multi'){
+      answers[q.id] = [...document.querySelectorAll(`input[name=q${q.id}]:checked`)].map(i => i.value).join('');
+    } else if (q.qtype === 'fill'){
+      answers[q.id] = [...document.querySelectorAll(`input[name=q${q.id}]`)].map(i => i.value.trim()).join(';');
+    } else if (q.qtype === 'practical'){
+      const input = document.querySelector(`input[name=file_${q.id}]`);
+      if (input) for (const f of input.files) form.append(`file_${q.id}`, f);
+      answers[q.id] = '';
+    }
+  }
+  form.append('answers', JSON.stringify(answers));
+  try {
+    const resp = await fetch(`/api/exams/${currentExam.exam.id}/submit`, {method:'POST', body: form});
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.detail || '提交失败');
+    clearTimers();
+    let detailHtml = '';
+    if (data.detail){
+      detailHtml = '<div class="card"><h2>答题明细</h2>' + data.detail.map((d, i) => `
+        <div class="q"><div class="stem">${i+1}. <span class="tag type">${TYPE_LABEL[d.qtype]}</span> ${esc(d.stem)}</div>
+        <p>你的答案：<b>${esc(d.user_answer || '（未作答）')}</b>　正确答案：<b>${esc(d.answer || '—')}</b>　
+        得分：${d.got_score === null ? '待评分' : d.got_score + ' / ' + d.score}</p></div>`).join('') + '</div>';
+    }
+    $('#app').innerHTML = `
+      <div class="card" style="text-align:center">
+        <h2>${auto ? '时间到，已自动交卷' : '交卷成功'}</h2>
+        <div class="big-score">${data.objective_score} <span style="font-size:18px;color:#6b7280">/ ${data.max_score} 分</span></div>
+        <p>${data.practical_pending ? '以上为客观题得分，实操题待管理员评分，评分后总分更新。' : '以上为最终得分。'}</p>
+        <p class="muted">切屏次数：${data.switch_count}</p>
+        <button class="btn" onclick="showStudentHome()">返回考试列表</button>
+      </div>${detailHtml}`;
+  } catch(err){
+    submitted = false;
+    if (btn){ btn.disabled = false; btn.textContent = '提交答卷'; }
+    alert(err.message);
+  }
+}
+
+/* ============ 管理端 ============ */
+async function showAdmin(){
+  clearTimers();
+  $('#nav-btn').textContent = '考生端';
+  const app = $('#app'); app.dataset.view = 'admin';
+  if (!adminToken){
+    app.innerHTML = `<div class="card" style="max-width:420px;margin:40px auto">
+      <h2>管理员登录</h2>
+      <label>账号</label><input type="text" id="admin-user" style="width:100%">
+      <label>密码</label><input type="password" id="admin-pass" style="width:100%"
+        onkeydown="if(event.key==='Enter')adminLogin()">
+      <p><button class="btn" style="width:100%" onclick="adminLogin()">登录</button></p></div>`;
+    return;
+  }
+  app.innerHTML = `
+    <div class="card"><h2 id="exam-form-title">创建考试</h2>
+      <input type="hidden" id="exam-id">
+      <label>考试名称</label><input type="text" id="exam-name" style="width:100%" placeholder="如：2026年第一季度业务考试">
+      <div class="row">
+        <div><label>开启时间</label><input type="datetime-local" id="exam-start"></div>
+        <div><label>结束时间</label><input type="datetime-local" id="exam-end"></div>
+      </div>
+      <div class="checkbox-line"><input type="checkbox" id="exam-multi-partial" checked>
+        <label for="exam-multi-partial">多选题漏选给一半分（错选多选仍为 0 分）</label></div>
+      <div class="checkbox-line"><input type="checkbox" id="exam-show-answers">
+        <label for="exam-show-answers">交卷后给考生看正确答案和明细</label></div>
+      <p class="row"><button class="btn" onclick="saveExam()">保存考试</button>
+        <button class="btn secondary" onclick="resetExamForm()">清空</button>
+        <button class="btn secondary" onclick="adminLogout()">退出登录</button></p>
+    </div>
+    <div class="card"><h2>考试列表</h2><div id="admin-exam-list">加载中…</div></div>
+    <div id="admin-detail"></div>`;
+  await loadAdminExams();
+}
+async function adminLogin(){
+  try {
+    const data = await api('/api/admin/login', {method:'POST',
+      body: JSON.stringify({user: $('#admin-user').value.trim(), pass: $('#admin-pass').value})});
+    adminToken = data.token; localStorage.setItem('admin_token', adminToken);
+    showAdmin();
+  } catch(err){ alert(err.message); }
+}
+function adminLogout(){ adminToken = ''; localStorage.removeItem('admin_token'); showAdmin(); }
+function resetExamForm(){
+  $('#exam-id').value = ''; $('#exam-name').value = '';
+  $('#exam-start').value = ''; $('#exam-end').value = '';
+  $('#exam-multi-partial').checked = true; $('#exam-show-answers').checked = false;
+  $('#exam-form-title').textContent = '创建考试';
+}
+async function saveExam(){
+  const payload = {
+    name: $('#exam-name').value.trim(),
+    start_at: $('#exam-start').value, end_at: $('#exam-end').value,
+    multi_partial: $('#exam-multi-partial').checked,
+    show_answers: $('#exam-show-answers').checked,
+  };
+  const id = $('#exam-id').value;
+  try {
+    await api(id ? `/api/admin/exams/${id}` : '/api/admin/exams',
+      {method: id ? 'PUT' : 'POST', body: JSON.stringify(payload)});
+    resetExamForm(); await loadAdminExams();
+  } catch(err){ alert(err.message); }
+}
+let adminExams = [];
+async function loadAdminExams(){
+  const el = $('#admin-exam-list'); if (!el) return;
+  try {
+    const data = await api('/api/admin/exams');
+    syncOffset(data.server_now);
+    adminExams = data.exams;
+    if (!data.exams.length){ el.innerHTML = '<p class="muted">暂无考试，先在上方创建。</p>'; return; }
+    el.innerHTML = `<table><tr><th>考试</th><th>时间窗</th><th>状态</th><th>题目/交卷</th><th>操作</th></tr>` +
+      data.exams.map(e => `<tr>
+        <td><b>${esc(e.name)}</b><br><span class="muted">满分 ${e.total_score}</span></td>
+        <td>${fmtTime(e.start_at)}<br>至 ${fmtTime(e.end_at)}</td>
+        <td><span class="tag ${e.status}">${STATUS_LABEL[e.status]}</span></td>
+        <td>${e.question_count} 题 / ${e.submission_count} 卷</td>
+        <td class="row">
+          <button class="btn small" onclick="showImport(${e.id})">导入题库</button>
+          <button class="btn small secondary" onclick="showSubmissions(${e.id})">成绩</button>
+          <button class="btn small secondary" onclick="editExam(${e.id})">编辑</button>
+          <button class="btn small danger" onclick="deleteExam(${e.id})">删除</button>
+        </td></tr>`).join('') + '</table>';
+  } catch(err){
+    if (err.message.includes('未登录')){ adminToken=''; localStorage.removeItem('admin_token'); showAdmin(); }
+    else el.innerHTML = `<p class="error">${esc(err.message)}</p>`;
+  }
+}
+function editExam(id){
+  const e = adminExams.find(x => x.id === id); if (!e) return;
+  $('#exam-id').value = e.id; $('#exam-name').value = e.name;
+  $('#exam-start').value = e.start_at.slice(0,16); $('#exam-end').value = e.end_at.slice(0,16);
+  $('#exam-multi-partial').checked = e.multi_partial;
+  $('#exam-show-answers').checked = e.show_answers;
+  $('#exam-form-title').textContent = '编辑考试';
+  window.scrollTo(0, 0);
+}
+async function deleteExam(id){
+  if (!confirm('删除该考试？题目、答卷和附件都会一并删除，不能恢复。')) return;
+  try { await api(`/api/admin/exams/${id}`, {method:'DELETE'}); $('#admin-detail').innerHTML=''; await loadAdminExams(); }
+  catch(err){ alert(err.message); }
+}
+
+/* ---- Word 导入预览 ---- */
+let previewQuestions = [], previewExamId = null;
+function showImport(examId){
+  const e = adminExams.find(x => x.id === examId);
+  $('#admin-detail').innerHTML = `<div class="card"><h2>导入题库：${esc(e.name)}</h2>
+    <p class="muted">上传 Word 题库（.docx，含答案），解析后先预览确认再写入。
+    ${e.question_count ? `<span class="warn">注意：该考试已有 ${e.question_count} 道题，确认导入将覆盖原有题目。</span>` : ''}</p>
+    <div class="row"><input type="file" id="import-file" accept=".docx">
+    <button class="btn" onclick="uploadImport(${examId})">上传并解析</button></div>
+    <div id="import-preview"></div></div>`;
+  $('#admin-detail').scrollIntoView({behavior:'smooth'});
+}
+async function uploadImport(examId){
+  const file = $('#import-file').files[0];
+  if (!file){ alert('请选择 .docx 文件'); return; }
+  const form = new FormData(); form.append('file', file);
+  $('#import-preview').innerHTML = '<p>解析中…</p>';
+  try {
+    const resp = await fetch(`/api/admin/exams/${examId}/import`, {
+      method:'POST', headers:{'Authorization':'Bearer ' + adminToken}, body: form});
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.detail || '解析失败');
+    previewQuestions = data.questions; previewExamId = examId;
+    renderPreview(data.existing_count);
+  } catch(err){ $('#import-preview').innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+}
+function renderPreview(existingCount){
+  const total = previewQuestions.reduce((s, q) => s + Number(q.score || 0), 0);
+  const rows = previewQuestions.map((q, i) => `<tr>
+    <td>${i+1}</td><td><span class="tag type">${TYPE_LABEL[q.qtype]}</span></td>
+    <td>${esc(q.stem)}${q.options?.length ? '<br><span class="muted">' +
+      q.options.map((o, j) => String.fromCharCode(65+j) + '. ' + esc(o)).join('　') + '</span>' : ''}
+      ${q.warnings?.length ? '<br><span class="warn">⚠ ' + q.warnings.map(esc).join('；') + '</span>' : ''}</td>
+    <td>${q.answer ? esc(q.answer) : '<span class="warn">无答案</span>'}</td>
+    <td><input type="number" min="0" step="0.5" value="${q.score}" style="width:70px"
+      onchange="previewQuestions[${i}].score = Number(this.value); renderPreview(${existingCount})"></td>
+    <td><button class="btn small danger" onclick="previewQuestions.splice(${i},1); renderPreview(${existingCount})">删除</button></td>
+  </tr>`).join('');
+  $('#import-preview').innerHTML = `
+    <p>共解析出 <b>${previewQuestions.length}</b> 题，总分 <b>${total}</b> 分。
+    标红的题目请检查（无答案的客观题导入后不计分）。可改分值、删题，确认无误后写入。
+    ${existingCount ? `<span class="warn">确认后将覆盖原有 ${existingCount} 道题。</span>` : ''}</p>
+    <table><tr><th>#</th><th>题型</th><th>题干/选项</th><th>答案</th><th>分值</th><th></th></tr>${rows}</table>
+    <p><button class="btn" onclick="confirmImport()">确认导入（${previewQuestions.length} 题）</button></p>`;
+}
+async function confirmImport(){
+  if (!previewQuestions.length){ alert('没有题目'); return; }
+  try {
+    const data = await api(`/api/admin/exams/${previewExamId}/import/confirm`,
+      {method:'POST', body: JSON.stringify({questions: previewQuestions})});
+    alert(`导入成功，共 ${data.count} 题`);
+    $('#admin-detail').innerHTML = '';
+    await loadAdminExams();
+  } catch(err){ alert(err.message); }
+}
+
+/* ---- 成绩 ---- */
+async function showSubmissions(examId){
+  try {
+    const data = await api(`/api/admin/exams/${examId}/submissions`);
+    const rows = data.submissions.map(s => `<tr>
+      <td>${esc(s.name)}</td><td>${esc(s.work_id)}</td>
+      <td>${s.objective_score}</td>
+      <td>${s.practical_score === null ? '<span class="warn">待评分</span>' : s.practical_score}</td>
+      <td><b>${s.total_score}</b> / ${s.max_score}</td>
+      <td>${s.switch_count ? `<span class="warn">${s.switch_count}</span>` : 0}</td>
+      <td>${fmtTime(s.submitted_at)}</td>
+      <td class="row">
+        <button class="btn small" onclick="showSubmissionDetail(${s.id}, ${examId})">明细/打分</button>
+        <button class="btn small danger" onclick="deleteSubmission(${s.id}, ${examId})">删除答卷</button>
+      </td></tr>`).join('');
+    $('#admin-detail').innerHTML = `<div class="card"><h2>成绩：${esc(data.exam.name)}</h2>
+      <p><button class="btn small secondary" onclick="window.open('/api/admin/exams/${examId}/export.csv')">导出成绩 CSV</button>
+      <span class="muted">删除答卷后，该考生可重新参加考试。</span></p>
+      ${data.submissions.length
+        ? `<table><tr><th>姓名</th><th>工号</th><th>客观分</th><th>实操分</th><th>总分</th><th>切屏</th><th>交卷时间</th><th>操作</th></tr>${rows}</table>`
+        : '<p class="muted">暂无交卷</p>'}
+      <div id="submission-detail"></div></div>`;
+    $('#admin-detail').scrollIntoView({behavior:'smooth'});
+  } catch(err){ alert(err.message); }
+}
+async function deleteSubmission(id, examId){
+  if (!confirm('删除这份答卷？删除后该考生可以重考。')) return;
+  try { await api(`/api/admin/submissions/${id}`, {method:'DELETE'}); await showSubmissions(examId); await loadAdminExams(); }
+  catch(err){ alert(err.message); }
+}
+async function showSubmissionDetail(id, examId){
+  try {
+    const d = await api(`/api/admin/submissions/${id}`);
+    const detail = d.detail.map((q, i) => {
+      let extra = '';
+      if (q.qtype === 'practical'){
+        extra = (q.files.length
+          ? q.files.map(f => `<div>📎 <a href="/api/admin/files/${f.id}" target="_blank">${esc(f.filename)}</a>
+              <span class="muted">(${(f.size/1024).toFixed(1)} KB)</span></div>`).join('')
+          : '<div class="muted">未上传附件</div>') +
+          `<div style="margin-top:8px">实操打分（满分 ${q.score}）：
+            <input type="number" min="0" max="${q.score}" step="0.5" style="width:80px"
+              id="grade-${q.question_id}" value="${q.got_score === null ? '' : q.got_score}">
+            <button class="btn small" onclick="gradePractical(${id}, ${q.question_id}, ${examId})">保存打分</button></div>`;
+      }
+      return `<div class="q"><div class="stem">${i+1}. <span class="tag type">${TYPE_LABEL[q.qtype]}</span>
+        （${q.score}分）${esc(q.stem)}</div>
+        ${q.options?.length ? '<div class="muted">' + q.options.map((o, j) => String.fromCharCode(65+j) + '. ' + esc(o)).join('　') + '</div>' : ''}
+        <p>考生答案：<b>${esc(q.user_answer || '（未作答）')}</b>　标准答案：<b>${esc(q.answer || '—')}</b>　
+        得分：<b>${q.got_score === null ? '待评分' : q.got_score}</b> / ${q.score}</p>${extra}</div>`;
+    }).join('');
+    $('#submission-detail').innerHTML = `<hr><h3>${esc(d.name)}（${esc(d.work_id)}）答卷明细</h3>
+      <p class="muted">客观分 ${d.objective_score} · 实操分 ${d.practical_score === null ? '待评分' : d.practical_score} ·
+      总分 ${d.total_score} / ${d.max_score} · 切屏 ${d.switch_count} 次 · 交卷 ${fmtTime(d.submitted_at)}</p>${detail}`;
+    $('#submission-detail').scrollIntoView({behavior:'smooth'});
+  } catch(err){ alert(err.message); }
+}
+async function gradePractical(submissionId, questionId, examId){
+  const val = document.getElementById('grade-' + questionId).value;
+  if (val === ''){ alert('请填写分数'); return; }
+  try {
+    const data = await api(`/api/admin/submissions/${submissionId}/grade`,
+      {method:'POST', body: JSON.stringify({grades: {[questionId]: Number(val)}})});
+    alert(`打分已保存，总分更新为 ${data.total_score}`);
+    await showSubmissions(examId);
+    await showSubmissionDetail(submissionId, examId);
+  } catch(err){ alert(err.message); }
+}
+
+showStudentHome();
+</script>
+</body>
+</html>

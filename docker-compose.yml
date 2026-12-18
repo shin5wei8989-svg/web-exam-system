@@ -1,0 +1,13 @@
+services:
+  exam:
+    build: .
+    container_name: exam-site
+    ports:
+      - "8001:8001"
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
